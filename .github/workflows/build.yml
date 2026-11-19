@@ -1,0 +1,272 @@
+name: 构建与打包
+
+on:
+  push:
+    branches: [ "main" ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ "main" ]
+  release:
+    types: [ published ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.ref }}
+  # tag / Release 触发的发布流程不允许被后来的事件取消。
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  check:
+    name: 静态检查与单元测试
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: 安装 Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: 安装 Android SDK 组件
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-36" "build-tools;35.0.0"
+
+      - name: 配置 Gradle 缓存
+        uses: gradle/actions/setup-gradle@v4
+
+      # 不带 rootfs 的快速编译，先确认 Kotlin/Compose 代码本身能过。
+      - name: 编译 Debug
+        run: ./gradlew --no-daemon --console=plain :app:assembleDebug
+
+      - name: 运行单元测试
+        run: ./gradlew --no-daemon --console=plain :app:testDebugUnitTest
+
+      - name: Android Lint
+        run: ./gradlew --no-daemon --console=plain :app:lintDebug
+
+      - name: 上传 Lint 报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lint-report
+          path: app/build/reports/lint-results-debug.html
+          if-no-files-found: ignore
+          retention-days: 14
+
+  build:
+    name: APK-${{ matrix.abi }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    needs: [ check ]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: arm64-v8a
+            arch: arm64
+          - abi: x86_64
+            arch: amd64
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      # rootfs 镜像 + 双份 APK 比较占空间，先清掉 runner 上无关的大目录。
+      - name: 释放磁盘空间
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune -af || true
+          df -h
+
+      - name: 安装基础工具
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends jq curl unzip gzip
+
+      # arm64 rootfs 在 x86_64 runner 上通过 binfmt 模拟构建。
+      - name: 注册 QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: 安装 JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: 安装 Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: 安装 Android SDK 组件
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-36" "build-tools;35.0.0"
+
+      - name: 配置 Gradle 缓存
+        uses: gradle/actions/setup-gradle@v4
+
+      # toolchain/alkaid0.version 是 alkaid0 服务端版本的唯一来源；
+      # 这里不写死版本，避免和 Dockerfile / BuildConfig 漂移。
+      - name: 读取 alkaid0 版本
+        id: alkaid0
+        run: |
+          version="$(tr -d '[:space:]' < toolchain/alkaid0.version)"
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "使用 alkaid0 v${version}（来源：toolchain/alkaid0.version）"
+
+      # 现场确认对应 tag 的 Release 资产存在，早失败好过在 Docker 里等半天。
+      - name: 校验 GitHub Release 资产
+        env:
+          VERSION: ${{ steps.alkaid0.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          case "$ARCH" in
+            arm64) asset="alkaid0-linux-arm64" ;;
+            amd64) asset="alkaid0-linux-amd64" ;;
+            *) echo "unsupported arch: $ARCH" >&2; exit 1 ;;
+          esac
+          url="https://github.com/cxykevin/alkaid0/releases/download/v${VERSION}/${asset}"
+          echo "HEAD ${url}"
+          curl -fsSIL --retry 5 --retry-delay 3 --retry-all-errors "$url" > /dev/null
+
+      # proot 二进制随仓库提交（Termux 的预编译包），这里只做存在性校验。
+      - name: 校验 proot 二进制
+        run: |
+          for abi in arm64-v8a x86_64; do
+            for lib in libproot.so libproot-loader.so libtalloc.so libandroid-shmem.so; do
+              test -s "app/src/main/jniLibs/${abi}/${lib}" \
+                || { echo "缺少 jniLibs/${abi}/${lib}" >&2; exit 1; }
+            done
+          done
+
+      - name: 构建 rootfs（${{ matrix.arch }}）
+        env:
+          PROFILE: minimal
+        run: ./toolchain/build-rootfs.sh "${{ matrix.arch }}"
+
+      # 单 ABI APK：删掉别的架构的 rootfs 资产。
+      - name: 清理其他 ABI 资产
+        env:
+          ABI: ${{ matrix.abi }}
+        run: |
+          cd app/src/main/assets/rootfs
+          ls -lh
+          find . -maxdepth 1 -type f ! -name "${ABI}.*" -delete
+          ls -lh
+
+      - name: 校验 rootfs 资产
+        env:
+          ABI: ${{ matrix.abi }}
+          VERSION: ${{ steps.alkaid0.outputs.version }}
+        run: |
+          rootfs="app/src/main/assets/rootfs/${ABI}.rootfs"
+          info="app/src/main/assets/rootfs/${ABI}.info"
+          test -s "$rootfs"
+          grep -qx "abi=${ABI}" "$info"
+          grep -qx "alkaid0=${VERSION}" "$info"
+          grep '^sha256=' "$info" | cut -d= -f2 | tr -d '\n' > /tmp/rootfs.sha256
+          echo "  ${rootfs}" >> /tmp/rootfs.sha256
+          sha256sum -c /tmp/rootfs.sha256
+          cat "$info"
+
+      - name: 计算产品版本
+        id: product
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "name=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+            echo "code=${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          else
+            echo "name=" >> "$GITHUB_OUTPUT"
+            echo "code=" >> "$GITHUB_OUTPUT"
+          fi
+
+      # 配置了 secrets 就用正式 keystore，否则 release 回退到 debug 签名。
+      - name: 准备签名密钥
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [[ -n "${KEYSTORE_BASE64}" ]]; then
+            echo "${KEYSTORE_BASE64}" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "ANDROID_KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+            echo "已配置 release keystore"
+          else
+            echo "未配置 ANDROID_KEYSTORE_BASE64，release 将使用 debug keystore"
+          fi
+
+      - name: 构建 Debug 与 Release APK
+        env:
+          APP_VERSION_NAME: ${{ steps.product.outputs.name }}
+          APP_VERSION_CODE: ${{ steps.product.outputs.code }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: ./gradlew --no-daemon --console=plain :app:assembleDebug :app:assembleRelease
+
+      - name: 整理产物
+        env:
+          ABI: ${{ matrix.abi }}
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk \
+             "dist/alkaid0-android-${ABI}-debug.apk"
+          cp app/build/outputs/apk/release/app-release.apk \
+             "dist/alkaid0-android-${ABI}-release.apk"
+          cp app/build/outputs/mapping/release/mapping.txt \
+             "dist/alkaid0-android-${ABI}-mapping.txt" || true
+          (cd dist && sha256sum *.apk > "alkaid0-android-${ABI}-sha256sums.txt")
+          ls -lh dist
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: alkaid0-android-${{ matrix.abi }}
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+  publish:
+    name: 发布 Release
+    runs-on: ubuntu-latest
+    needs: [ build ]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'release' && github.event.action == 'published')
+    permissions:
+      contents: write
+    steps:
+      - name: 下载全部 APK
+        uses: actions/download-artifact@v4
+        with:
+          pattern: alkaid0-android-*
+          path: ./dist
+          merge-multiple: true
+
+      - name: 生成汇总校验和
+        run: |
+          cd dist
+          ls -lh
+          sha256sum *.apk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: 上传到 GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: alkaid0 for Android ${{ github.ref_name }}
+          files: |
+            dist/*.apk
+            dist/*-mapping.txt
+            dist/SHA256SUMS.txt
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

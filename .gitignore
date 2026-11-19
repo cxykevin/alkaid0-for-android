@@ -1,0 +1,33 @@
+# Gradle / Android
+.gradle/
+.gradle-home/
+.android-user/
+build/
+*/build/
+local.properties
+.kotlin/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# IDE
+.idea/
+*.iml
+.DS_Store
+
+# signing material
+*.jks
+*.keystore
+
+# alkaid0 agent workspace (local indexes / databases, never part of the repo)
+.alkaid0/
+
+# local scratch output
+dist/
+.proot-fetch.*
+
+# rootfs / proot build artifacts (rebuilt by toolchain scripts; too large for git)
+app/src/main/assets/rootfs/*.rootfs
+app/src/main/assets/rootfs/*.info
+toolchain/proot/
+.rootfs-export.*

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Alkaid0</string>
+    <string name="notif_channel_runtime">运行状态</string>
+    <string name="notif_running">Alkaid0 正在运行</string>
+    <string name="notif_starting">正在启动容器…</string>
+    <string name="notif_stop">停止</string>
+</resources>
